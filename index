@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Reels Kiosk</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<style>
+  :root{
+    --bg:#15121f; --panel:#221d33; --ink:#f4f1fb; --muted:#9d96b8; --accent:#ff5d8f;
+    --bar:132px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none;
+    -webkit-user-select:none;user-select:none;cursor:none}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;
+    font-family:"Avenir Next","Segoe UI",system-ui,sans-serif;touch-action:pan-y;overscroll-behavior:none}
+
+  /* Portrait lock: shown when the screen is landscape */
+  #rotate{display:none;position:fixed;inset:0;z-index:99;background:var(--bg);
+    align-items:center;justify-content:center;text-align:center;font-size:28px;padding:40px}
+  @media (orientation:landscape){#rotate{display:flex}}
+
+  #feed{position:fixed;inset:0 0 var(--bar) 0;overflow-y:scroll;scroll-snap-type:y mandatory;
+    scroll-behavior:smooth;-webkit-overflow-scrolling:touch;scrollbar-width:none;overscroll-behavior:contain}
+  #feed::-webkit-scrollbar{display:none}
+  .slide{height:100%;scroll-snap-align:start;scroll-snap-stop:always;position:relative;
+    display:flex;justify-content:center;align-items:flex-start;overflow:hidden}
+  .stage{width:540px;flex:none;transform-origin:top center;background:#fff;border-radius:10px}
+  .stage .instagram-media{margin:0 !important;min-width:0 !important;max-width:none !important;width:100% !important}
+  .loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    color:var(--muted);font-size:22px;pointer-events:none}
+
+  /* Bottom control bar */
+  #bar{position:fixed;left:0;right:0;bottom:0;height:var(--bar);background:var(--panel);
+    display:flex;align-items:center;gap:20px;padding:0 24px calc(env(safe-area-inset-bottom,0px))}
+  .btn{flex:none;width:96px;height:96px;border-radius:50%;border:0;background:#322b4a;color:var(--ink);
+    font-size:44px;line-height:1;display:flex;align-items:center;justify-content:center;
+    touch-action:manipulation}
+  .btn:active{background:var(--accent);transform:scale(.94)}
+  .btn[disabled]{opacity:.3}
+  #meta{flex:1;min-width:0;text-align:center}
+  #count{font-size:26px;font-weight:600}
+  #dots{display:flex;gap:8px;justify-content:center;margin-top:12px;flex-wrap:wrap}
+  .dot{width:10px;height:10px;border-radius:50%;background:#4a4166}
+  .dot.on{background:var(--accent);width:26px;border-radius:6px}
+
+  /* Hidden admin: press and hold the counter for 3 seconds */
+  #admin{display:none;position:fixed;inset:0;z-index:50;background:var(--bg);padding:32px;flex-direction:column;gap:16px;
+    cursor:auto;-webkit-user-select:text;user-select:text}
+  #admin *{cursor:auto;-webkit-user-select:text;user-select:text}
+  #admin h2{margin:0;font-size:30px}
+  #admin p{margin:0;color:var(--muted);font-size:18px}
+  #admin textarea{flex:1;border-radius:12px;border:2px solid #4a4166;background:var(--panel);color:var(--ink);
+    padding:16px;font:16px/1.4 ui-monospace,Menlo,monospace}
+  #admin .row{display:flex;gap:16px}
+  #admin button{flex:1;height:72px;border:0;border-radius:14px;font-size:24px;color:#fff;background:#322b4a}
+  #admin button.primary{background:var(--accent)}
+</style>
+</head>
+<body>
+
+<div id="rotate">Please turn the screen to portrait.</div>
+<div id="feed" aria-live="polite"></div>
+
+<div id="bar">
+  <button class="btn" id="prev" aria-label="Previous reel">&#8593;</button>
+  <div id="meta"><div id="count"></div><div id="dots"></div></div>
+  <button class="btn" id="next" aria-label="Next reel">&#8595;</button>
+</div>
+
+<div id="admin">
+  <h2>Reel database</h2>
+  <p>One Instagram reel link per line (or paste full embed codes). Saved on this device.</p>
+  <textarea id="db" spellcheck="false"></textarea>
+  <div class="row">
+    <button id="reset">Restore defaults</button>
+    <button id="cancel">Cancel</button>
+    <button class="primary" id="save">Save</button>
+  </div>
+</div>
+
+<script>
+/* ============ DATABASE ============
+   Add reels here (permalink or full embed code), or use the hidden admin
+   screen (press and hold the counter for 3 seconds) to edit on the device. */
+const DEFAULT_REELS = [
+  "https://www.instagram.com/reel/DeDk8CIIUdu/",
+  "https://www.instagram.com/reel/Dc1fzIwsZte/",
+  "https://www.instagram.com/reel/Dfk0rJEjKk0/",
+  // "https://www.instagram.com/reel/XXXXXXXXXXX/",
+];
+const IDLE_RESET_MS = 90000;   // return to first reel after inactivity (0 = off)
+const DB_KEY = "reelsKioskDb";
+/* ================================== */
+
+const feed = document.getElementById("feed");
+let reels = [], slides = [], current = 0;
+
+function load(){
+  try{ const s = localStorage.getItem(DB_KEY); if(s){ const a = JSON.parse(s); if(Array.isArray(a)&&a.length) return a; } }catch(e){}
+  return DEFAULT_REELS.slice();
+}
+function permalinkOf(item){
+  const m = String(item).match(/instagram\.com\/(?:[\w.]+\/)?(reel|reels|p|tv)\/([\w-]+)/i);
+  return m ? "https://www.instagram.com/" + (m[1]==="reels"?"reel":m[1].toLowerCase()) + "/" + m[2] + "/" : null;
+}
+function parseDb(text){
+  // Full embed codes are split on </blockquote>; otherwise one link per line.
+  const parts = /<blockquote/i.test(text) ? text.split(/<\/blockquote>/i) : text.split(/\n+/);
+  const out = [];
+  parts.forEach(p=>{ const u = permalinkOf(p); if(u && !out.includes(u)) out.push(u); });
+  return out;
+}
+function embedHtml(url){
+  return '<blockquote class="instagram-media" data-instgrm-captioned data-instgrm-permalink="'+url+'?utm_source=ig_embed" data-instgrm-version="14" style="background:#FFF;border:0;margin:0;padding:0;width:100%"><a href="'+url+'" target="_blank" rel="noopener">View this post on Instagram</a></blockquote>';
+}
+
+function build(){
+  feed.innerHTML = ""; slides = [];
+  reels = load().map(permalinkOf).filter(Boolean);
+  const dots = document.getElementById("dots"); dots.innerHTML = "";
+  reels.forEach((url,i)=>{
+    const s = document.createElement("section");
+    s.className = "slide"; s.dataset.url = url;
+    s.innerHTML = '<div class="loading">Loading reel…</div><div class="stage"></div>';
+    feed.appendChild(s); slides.push(s);
+    const d = document.createElement("div"); d.className = "dot"; dots.appendChild(d);
+  });
+  current = 0; feed.scrollTop = 0; layout(); mount(0); updateUi();
+}
+
+/* Scale the 540px-wide embed to fill the portrait screen */
+function layout(){
+  const w = feed.clientWidth, h = feed.clientHeight;
+  const scale = Math.min((w*0.97)/540, h/910);
+  slides.forEach(s=>{
+    const st = s.querySelector(".stage");
+    st.style.transform = "scale("+scale+")";
+    st.style.marginTop = Math.max(0,(h - 880*scale)/2) + "px";
+  });
+}
+
+/* Only render the current reel and its neighbours (keeps the kiosk light) */
+function mount(i){
+  [i-1,i,i+1].forEach(n=>{
+    const s = slides[n]; if(!s || s.dataset.mounted) return;
+    s.dataset.mounted = "1";
+    s.querySelector(".stage").innerHTML = embedHtml(s.dataset.url);
+    const done = ()=>{ const l = s.querySelector(".loading"); if(l) l.remove(); };
+    setTimeout(done, 4000);
+  });
+  if(window.instgrm && window.instgrm.Embeds) window.instgrm.Embeds.process();
+}
+
+function updateUi(){
+  document.getElementById("count").textContent = reels.length ? (current+1)+" of "+reels.length : "No reels yet";
+  document.getElementById("prev").disabled = current<=0;
+  document.getElementById("next").disabled = current>=reels.length-1;
+  [...document.getElementById("dots").children].forEach((d,i)=>d.classList.toggle("on",i===current));
+}
+function goTo(i){
+  i = Math.max(0, Math.min(reels.length-1, i));
+  feed.scrollTo({top: i*feed.clientHeight, behavior:"smooth"});
+}
+
+let scrollTimer;
+feed.addEventListener("scroll", ()=>{
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(()=>{
+    const i = Math.round(feed.scrollTop/feed.clientHeight);
+    if(i!==current){ current = i; mount(i); updateUi(); }
+  }, 80);
+}, {passive:true});
+
+document.getElementById("prev").onclick = ()=>goTo(current-1);
+document.getElementById("next").onclick = ()=>goTo(current+1);
+window.addEventListener("resize", ()=>{ layout(); feed.scrollTop = current*feed.clientHeight; });
+
+/* Touch-only: ignore mouse and pen, block context menu, pinch zoom and double-tap zoom */
+["contextmenu","gesturestart","gesturechange","dragstart"].forEach(e=>document.addEventListener(e,ev=>{
+  if(!document.getElementById("admin").contains(ev.target)) ev.preventDefault();
+}));
+document.addEventListener("pointerdown", ev=>{
+  if(ev.pointerType==="mouse" || ev.pointerType==="pen"){ ev.preventDefault(); ev.stopPropagation(); }
+}, true);
+document.addEventListener("touchmove", ev=>{ if(ev.touches.length>1) ev.preventDefault(); }, {passive:false});
+document.addEventListener("keydown", ev=>{
+  if(!document.getElementById("admin").contains(ev.target)) ev.preventDefault();
+}, true);
+
+/* Idle reset */
+let idle;
+function bump(){
+  if(!IDLE_RESET_MS) return;
+  clearTimeout(idle);
+  idle = setTimeout(()=>{ if(current!==0) goTo(0); }, IDLE_RESET_MS);
+}
+["touchstart","touchmove","pointerdown"].forEach(e=>document.addEventListener(e,bump,{passive:true,capture:true}));
+bump();
+
+/* Hidden admin */
+const admin = document.getElementById("admin"), db = document.getElementById("db");
+let hold;
+const meta = document.getElementById("count");
+meta.addEventListener("touchstart", ()=>{ hold = setTimeout(openAdmin, 3000); }, {passive:true});
+["touchend","touchcancel","touchmove"].forEach(e=>meta.addEventListener(e,()=>clearTimeout(hold),{passive:true}));
+function openAdmin(){ db.value = load().join("\n"); admin.style.display = "flex"; }
+document.getElementById("cancel").onclick = ()=>{ admin.style.display = "none"; };
+document.getElementById("reset").onclick = ()=>{ db.value = DEFAULT_REELS.join("\n"); };
+document.getElementById("save").onclick = ()=>{
+  const list = parseDb(db.value);
+  try{ localStorage.setItem(DB_KEY, JSON.stringify(list.length?list:DEFAULT_REELS)); }catch(e){}
+  admin.style.display = "none"; build();
+};
+
+/* Instagram embed script */
+const sc = document.createElement("script");
+sc.async = true; sc.src = "https://www.instagram.com/embed.js";
+sc.onload = ()=>{ if(window.instgrm) window.instgrm.Embeds.process(); };
+document.body.appendChild(sc);
+
+build();
+</script>
+</body>
+</html>
